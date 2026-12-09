@@ -74,6 +74,15 @@ class Orboni_FF_Entries
     /** "began" once Fluent Forms' actions for the paid entry were started, "ended" once they returned. */
     public const META_ACTIONS = '_orboni_actions';
 
+    /** Pages said, in a note, to carry another address of this site (JSON). */
+    public const META_FOREIGN = '_orboni_foreign';
+
+    /** What the site's admin was emailed about, by reason (JSON): each reason once. */
+    public const META_ALERTED = '_orboni_alerted';
+
+    /** The pages the back link left open for the coin chosen on them, said once each (JSON). */
+    public const META_SPARED = '_orboni_spared';
+
     public const EVENTS_KEPT = 30;
 
     public const REVERSED = 'checkout.session.payment_reversed';
@@ -139,6 +148,8 @@ class Orboni_FF_Entries
         add_action(self::CHECK_HOOK, [self::class, 'check']);
         // However its status turned Cancelled: an admin in the entry's payment details, or another plugin.
         add_action('fluentform/after_payment_status_change', [self::class, 'status_changed'], 10, 2);
+        // A paid entry set back: by its payment details opened before the payment and saved after it, or another change.
+        add_action('fluentform/before_payment_status_change', [self::class, 'set_back'], 10, 2);
         add_action('fluentform/before_deleting_entries', [self::class, 'deleting'], 10, 2);
         // A form deleted with its entries (Fluent Forms 6.0.4 and later fire this; its entries go without `before_deleting_entries`).
         add_action('fluentform/before_form_delete', [self::class, 'form_deleting']);
@@ -489,11 +500,22 @@ class Orboni_FF_Entries
     public static function check($entry_id)
     {
         $entry_id = (int) $entry_id;
-        if (! self::entry($entry_id) || Orboni_FF_Settings::secret_key() === '') {
-            return;
-        }
+        try {
+            if (! self::entry($entry_id) || Orboni_FF_Settings::secret_key() === '') {
+                return;
+            }
 
-        self::read_back($entry_id);
+            self::read_back($entry_id);
+        } catch (Throwable $e) {
+            // A read that failed before any page was asked: the next read-back is still set.
+            Orboni_FF_Log::error(sprintf('Entry %d: the read-back failed: %s Tried again later.', $entry_id, $e->getMessage()));
+            try {
+                self::check_again($entry_id);
+            } catch (Throwable $again) {
+                // The database itself failing, say: nothing is set, and the cron callback ends quietly.
+                Orboni_FF_Log::error(sprintf('Entry %d: the next read-back could not be set either: %s', $entry_id, $again->getMessage()));
+            }
+        }
     }
 
     /**
@@ -613,6 +635,134 @@ class Orboni_FF_Entries
     }
 
     /**
+     * A paid entry set back, just before Fluent Forms writes it: one this
+     * plugin paid (its step `paid`), from Paid to a status that waits,
+     * Cancelled or Failed. Fluent Forms' payment details (the entry's
+     * transaction editor) post the whole transaction as the screen holds
+     * it, its charge ID included: details opened before the payment was
+     * recorded post another charge ID than the page that paid it, and set
+     * back what they showed; details that post that page are a change on
+     * purpose. Nothing is changed back: a note says so, and the site's
+     * admin gets one email, unless it was on purpose. Not Refunded, which
+     * nobody sets by mistake, and not this plugin's own change after money
+     * left the chain, made while its step says so.
+     *
+     * @param  string  $status  the new payment status
+     * @param  object|false  $submission  the entry as it is before the change
+     */
+    public static function set_back($status, $submission)
+    {
+        $status = (string) $status;
+        if (! is_object($submission) || empty($submission->id) || (string) ($submission->payment_status ?? '') !== 'paid'
+            || ! in_array($status, ['pending', 'processing', 'cancelled', 'failed'], true)) {
+            return;
+        }
+        $entry_id = (int) $submission->id;
+        try {
+            [$step, $paid_by] = self::step($entry_id);
+            if ($step !== self::PAID || $paid_by === '') {
+                return;
+            }
+            $label = self::status_label($status);
+            $saved = self::screen_charge();
+            if ($saved !== null && $saved !== $paid_by) {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the entry's new payment status, e.g. "Pending", 3: the charge ID the payment details saved, or "none" */
+                    __('This entry was paid with crypto (Orboni payment page %1$s), and its payment status has just been set to %2$s by its payment details, which were opened before the payment was recorded and saved after it: they saved the charge ID %3$s over the page that paid it. If that was not meant, set its payment status back to Paid and its charge ID to %1$s.', 'orboni-for-fluent-forms'),
+                    $paid_by,
+                    $label,
+                    $saved !== '' ? $saved : __('(none)', 'orboni-for-fluent-forms')
+                );
+                self::note($entry_id, $text);
+                self::alert($entry_id, 'set_back:'.$paid_by.':'.$status, $text);
+            } elseif ($saved !== null) {
+                self::note($entry_id, sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the entry's new payment status, e.g. "Pending" */
+                    __('This entry was paid with crypto (Orboni payment page %1$s), and its payment status has just been set to %2$s on its payment details.', 'orboni-for-fluent-forms'),
+                    $paid_by,
+                    $label
+                ));
+            } else {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the entry's new payment status, e.g. "Pending" */
+                    __('This entry was paid with crypto (Orboni payment page %1$s), and its payment status has just been set to %2$s by another change than its payment details (another plugin, or a change made on purpose). Check that it should not be Paid.', 'orboni-for-fluent-forms'),
+                    $paid_by,
+                    $label
+                );
+                self::note($entry_id, $text);
+                self::alert($entry_id, 'set_back:'.$paid_by.':'.$status, $text);
+            }
+        } catch (Throwable $e) {
+            // A listener of Fluent Forms': the change itself goes on.
+            Orboni_FF_Log::error(sprintf('Entry %d: set to %s after it was paid, but that could not be noted: %s', $entry_id, $status, $e->getMessage()));
+        }
+    }
+
+    /**
+     * The charge ID that Fluent Forms' payment details save in this request,
+     * as the screen held it; null outside that save.
+     *
+     * @return string|null
+     */
+    private static function screen_charge()
+    {
+        // phpcs:disable WordPress.Security.NonceVerification -- read inside Fluent Forms' own save of the payment details, which checked its nonce first.
+        if (! wp_doing_ajax() || ! isset($_REQUEST['route'], $_REQUEST['transaction']) || $_REQUEST['route'] !== 'update_transaction' || ! is_array($_REQUEST['transaction'])) {
+            return null;
+        }
+        $charge = isset($_REQUEST['transaction']['charge_id']) && is_string($_REQUEST['transaction']['charge_id']) ? sanitize_text_field(wp_unslash($_REQUEST['transaction']['charge_id'])) : '';
+        // phpcs:enable WordPress.Security.NonceVerification
+
+        return $charge;
+    }
+
+    /**
+     * An email to the site's admin address, once an entry and reason: what
+     * needs their attention, and the entry's screen.
+     *
+     * @return bool whether it was sent now
+     */
+    private static function alert($entry_id, $reason, $text)
+    {
+        $entry_id = (int) $entry_id;
+        $alerted = array_values(array_filter(self::json_meta($entry_id, self::META_ALERTED), 'is_string'));
+        if (in_array($reason, $alerted, true)) {
+            return false;
+        }
+        $alerted[] = $reason;
+        self::set_list($entry_id, self::META_ALERTED, $alerted);
+
+        $entry = self::entry($entry_id);
+        $screen = $entry ? admin_url('admin.php?page=fluent_forms&route=entries&form_id='.(int) $entry->form_id.'#/entries/'.$entry_id) : admin_url('admin.php?page=fluent_forms');
+        try {
+            $sent = wp_mail((string) get_option('admin_email'), sprintf(
+                /* translators: 1: site name, 2: entry number */
+                __('[%1$s] A crypto payment needs your attention: entry #%2$d', 'orboni-for-fluent-forms'),
+                wp_specialchars_decode((string) get_bloginfo('name'), ENT_QUOTES),
+                $entry_id
+            ), $text."\n\n".sprintf(
+                /* translators: %s: the entry's screen in the admin */
+                __('The entry: %s', 'orboni-for-fluent-forms'),
+                $screen
+            )."\n");
+        } catch (Throwable $e) {
+            // Another plugin's mailer: the note says it all the same.
+            Orboni_FF_Log::error(sprintf('Entry %d: the email to the site\'s admin failed: %s', $entry_id, $e->getMessage()));
+
+            return false;
+        }
+        if (! $sent) {
+            // The site's mailer refused it: logged, and not tried again (the note, or the log, says it all the same).
+            Orboni_FF_Log::error(sprintf('Entry %d: the email to the site\'s admin could not be sent (%s).', $entry_id, $reason));
+
+            return false;
+        }
+        Orboni_FF_Log::info(sprintf('Entry %d: the site\'s admin was emailed (%s).', $entry_id, $reason));
+
+        return true;
+    }
+
+    /**
      * Entries about to be deleted for good: their pages that can still be
      * paid are closed first, and their read-backs dropped. A deleted entry
      * has nowhere to keep a note, so only the log says what happened.
@@ -703,6 +853,9 @@ class Orboni_FF_Entries
             // Not this site's (a copy of the site, its database and key, under another address): not its to close.
             if (! self::belongs($entry_id, $session)) {
                 Orboni_FF_Log::error(sprintf('Entry %d: session %s is not this site\'s; not closed.', $entry_id, $id));
+                if ($notes) {
+                    self::foreign($entry_id, $session);
+                }
 
                 continue;
             }
@@ -786,7 +939,100 @@ class Orboni_FF_Entries
         return $id !== ''
             && in_array($id, self::sessions($entry_id), true)
             && (string) ($session['client_reference_id'] ?? '') === (string) (int) $entry_id
-            && (string) (((array) ($session['metadata'] ?? []))['fluentforms_site'] ?? '') === Orboni_FF_Settings::site_key();
+            && Orboni_FF_Settings::is_site(((array) ($session['metadata'] ?? []))['fluentforms_site'] ?? '');
+    }
+
+    /**
+     * A page of this entry that nobody may be paying, as Orboni shows it
+     * now: open, nothing paid, within its time, and no coin chosen on it. A
+     * coin chosen means an address was shown, and the payer may have sent to
+     * it from an exchange; Orboni's page chooses the coin by itself when it
+     * offers only one.
+     *
+     * @param  mixed  $session
+     */
+    public static function untouched($entry_id, $session)
+    {
+        return is_array($session) && self::belongs($entry_id, $session)
+            && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid'
+            && (int) ($session['expires_at'] ?? 0) > time()
+            && array_key_exists('payment', $session) && $session['payment'] === null;
+    }
+
+    /**
+     * A page of this entry, open with nothing paid, with a coin chosen on
+     * it: the payer may be paying it.
+     *
+     * @param  mixed  $session
+     */
+    public static function picking($entry_id, $session)
+    {
+        return is_array($session) && self::belongs($entry_id, $session)
+            && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid'
+            && ! empty($session['payment']);
+    }
+
+    /**
+     * The back link left this page open for the coin chosen on it: true the
+     * first time, so its note is written once however often the payer comes
+     * back by it.
+     */
+    public static function spare($entry_id, $session_id)
+    {
+        $spared = array_values(array_filter(self::json_meta($entry_id, self::META_SPARED), 'is_string'));
+        if (in_array((string) $session_id, $spared, true)) {
+            return false;
+        }
+        $spared[] = (string) $session_id;
+        self::set_list($entry_id, self::META_SPARED, array_slice($spared, -self::PAGES_READ));
+
+        return true;
+    }
+
+    /**
+     * Whether the page asked the entry's whole total, in its currency: read
+     * only, nothing noted. False when the entry costs more now.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    public static function covered($entry_id, array $session)
+    {
+        $entry = self::entry($entry_id);
+        if (! $entry) {
+            return false;
+        }
+        $currency = strtoupper((string) $entry->currency);
+
+        return strtoupper((string) ($session['currency'] ?? '')) === $currency
+            && (int) ($session['amount_total'] ?? 0) >= Orboni_FF_Settings::minor((int) $entry->payment_total, $currency);
+    }
+
+    /**
+     * The session is this entry's (its id among the entry's pages, the entry
+     * as its reference) but names another site: this site's address changed
+     * (http to https, a www) after the page was made. It is left alone, and
+     * a note says why, once a page.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    private static function foreign($entry_id, array $session)
+    {
+        $id = (string) ($session['id'] ?? '');
+        if ($id === '' || ! in_array($id, self::sessions($entry_id), true) || (string) ($session['client_reference_id'] ?? '') !== (string) (int) $entry_id) {
+            return;
+        }
+        $said = array_values(array_filter(self::json_meta($entry_id, self::META_FOREIGN), 'is_string'));
+        if (in_array($id, $said, true)) {
+            return;
+        }
+        $said[] = $id;
+        self::set_list($entry_id, self::META_FOREIGN, $said);
+        self::note($entry_id, sprintf(
+            /* translators: %s: Orboni checkout session id */
+            __('Orboni\'s payment page %s was made for this entry, but under another address of this site (the site\'s address changed since, from http to https or to or from www, say). It is left alone here; check it in the Orboni dashboard and mark the entry paid by hand if it was paid.', 'orboni-for-fluent-forms'),
+            $id
+        ));
+        Orboni_FF_Log::error(sprintf('Entry %d: session %s was made under another address of this site; left alone.', (int) $entry_id, $id));
     }
 
     /**
@@ -798,6 +1044,7 @@ class Orboni_FF_Entries
         $id = (string) ($session['id'] ?? '');
         if (! self::belongs($entry_id, $session)) {
             Orboni_FF_Log::error(sprintf('Entry %d: session %s is not this entry\'s; left alone.', $entry_id, $id));
+            self::foreign($entry_id, $session);
 
             return;
         }
@@ -822,6 +1069,8 @@ class Orboni_FF_Entries
             // by itself. Money that arrives anyway is said.
             if ($paid_here || in_array($payment, ['processing', 'partially_paid', 'held'], true)) {
                 self::left_alone($entry_id, $session);
+            } else {
+                self::vanished($entry_id, $session, __('This entry does not wait for it: nothing is to be sent back for it.', 'orboni-for-fluent-forms'));
             }
         } elseif ($paid_here) {
             if (! self::complete($entry_id, $session)) {
@@ -842,26 +1091,59 @@ class Orboni_FF_Entries
     private static function left_alone($entry_id, array $session)
     {
         $status = self::status($entry_id);
+        $payment = (string) ($session['payment_status'] ?? '');
         if ($status === 'paid') {
             // Marked paid by hand, as an admin does who has seen this money, or paid another way.
-            self::note($entry_id, sprintf(
+            $text = sprintf(
                 /* translators: 1: Orboni session id, 2: the amount received, with its currency */
                 __('A payment arrived on Orboni session %1$s (%2$s received) for this entry, which was marked paid by hand or paid another way before this payment was recorded. Check whether the payer also paid another way before sending anything back.', 'orboni-for-fluent-forms'),
                 (string) $session['id'],
                 self::money($session, 'amount_received')
-            ));
-
-            return;
+            );
+        } else {
+            $text = sprintf(
+                /* translators: 1: Orboni session id, 2: the amount received, with its currency, 3: the entry's payment status, e.g. "Cancelled" */
+                __('A payment arrived on Orboni session %1$s (%2$s received) for this entry, whose payment status is %3$s. It was left as it is: send the money back from your wallet, or record the payment by hand.', 'orboni-for-fluent-forms'),
+                (string) $session['id'],
+                self::money($session, 'amount_received'),
+                self::status_label($status)
+            );
+            Orboni_FF_Log::error(sprintf('Entry %d: paid on session %s while %s.', $entry_id, $session['id'], $status));
         }
+        self::note($entry_id, $text);
+        // Money that came and is the site's to settle: held, part of it, or all of it.
+        if (in_array($payment, ['held', 'partially_paid', 'paid'], true)) {
+            self::alert($entry_id, 'alone:'.$session['id'].':'.$payment, $text);
+        }
+    }
 
-        self::note($entry_id, sprintf(
-            /* translators: 1: Orboni session id, 2: the amount received, with its currency, 3: the entry's payment status, e.g. "Cancelled" */
-            __('A payment arrived on Orboni session %1$s (%2$s received) for this entry, whose payment status is %3$s. It was left as it is: send the money back from your wallet, or record the payment by hand.', 'orboni-for-fluent-forms'),
-            (string) $session['id'],
-            self::money($session, 'amount_received'),
-            self::status_label($status)
-        ));
-        Orboni_FF_Log::error(sprintf('Entry %d: paid on session %s while %s.', $entry_id, $session['id'], $status));
+    /**
+     * Money a page had, on its way, held, part paid or paid short, that
+     * Orboni now shows unpaid: it left the chain or never confirmed. Judged
+     * by the page as just read; its state as last applied only says what
+     * money was on it. A note, and one email to the site's admin.
+     *
+     * @param  array<string, mixed>  $session
+     * @param  string  $then  what it means for the entry
+     * @return bool whether it was so
+     */
+    private static function vanished($entry_id, array $session, $then)
+    {
+        $id = (string) $session['id'];
+        $was = (string) (explode(':', (string) (self::states($entry_id)[$id] ?? ''), 2)[1] ?? '');
+        if ((string) ($session['payment_status'] ?? '') !== 'unpaid' || ! in_array($was, ['processing', 'held', 'partially_paid', 'paid'], true)) {
+            return false;
+        }
+        $text = sprintf(
+            /* translators: %s: Orboni checkout session id */
+            __('The money that was on its way to Orboni payment page %s, or that arrived on it, is no longer on the chain, or was never confirmed: nothing is paid on that page now.', 'orboni-for-fluent-forms'),
+            $id
+        ).' '.$then;
+        self::note($entry_id, $text);
+        Orboni_FF_Log::error(sprintf('Entry %d: the money on session %s (%s) is gone.', $entry_id, $id, $was));
+        self::alert($entry_id, 'vanished:'.$id.':'.$was, $text);
+
+        return true;
     }
 
     /** "Cancelled", "Refunded": Fluent Forms' name for a payment status. */
@@ -915,6 +1197,8 @@ class Orboni_FF_Entries
                 return;
         }
 
+        self::vanished($entry_id, $session, __('The entry still waits for its payment.', 'orboni-for-fluent-forms'));
+
         if ($status === 'expired' && $payment === 'unpaid' && self::meta($entry_id, self::META_SESSION) === (string) $session['id']) {
             self::note($entry_id, __('The Orboni payment page expired with nothing paid. The entry stays Pending: the payer can pay it from the "Pay with crypto" link they were shown, or send the form again.', 'orboni-for-fluent-forms'));
         }
@@ -954,14 +1238,14 @@ class Orboni_FF_Entries
      */
     private static function covers($entry_id, array $session)
     {
+        if (self::covered($entry_id, $session)) {
+            return true;
+        }
         $entry = self::entry($entry_id);
         $currency = strtoupper((string) $entry->currency);
         $asked = (int) ($session['amount_total'] ?? 0);
         $asked_in = strtoupper((string) ($session['currency'] ?? ''));
         $due = Orboni_FF_Settings::minor((int) $entry->payment_total, $currency);
-        if ($asked_in === $currency && $asked >= $due) {
-            return true;
-        }
 
         if ((self::states($entry_id)[(string) $session['id']] ?? '') !== self::state($session)) {
             self::note($entry_id, sprintf(
@@ -1167,13 +1451,15 @@ class Orboni_FF_Entries
                     self::left_alone($entry_id, $session);
                     self::set_state($entry_id, $session);
                 } elseif ($left && $new) {
-                    self::note($entry_id, sprintf(
+                    $text = sprintf(
                         /* translators: %s: the amount still counted as received, with its currency */
                         __('Orboni reports that money which paid this entry left the chain (a reorganisation or a double spend); %s still counts as received. The entry was left as it is.', 'orboni-for-fluent-forms'),
                         self::money($session, 'amount_received')
-                    ));
+                    );
+                    self::note($entry_id, $text);
                     self::set_state($entry_id, $session);
                     Orboni_FF_Log::error(sprintf('Entry %d: payment reversed on session %s, the entry left as it is.', $entry_id, $id));
+                    self::alert($entry_id, 'reversed:'.$id, $text);
                 }
             } elseif ($grant && ! self::covers($entry_id, $session)) {
                 // Paid again, or a step left to do, on an entry that costs more now: left to the site.
@@ -1190,23 +1476,27 @@ class Orboni_FF_Entries
                 self::grant($entry_id, $session);
             } elseif ($take_back) {
                 if ($step !== self::REVERSING) {
-                    self::note($entry_id, sprintf(
+                    $text = sprintf(
                         /* translators: %s: the amount still counted as received, with its currency */
                         __('Orboni reports that money which paid this entry left the chain (a reorganisation or a double spend); %s still counts as received. The entry is marked Failed until the Orboni dashboard shows it paid again. The emails and integrations that ran when it was paid are not undone.', 'orboni-for-fluent-forms'),
                         self::money($session, 'amount_received')
-                    ));
+                    );
+                    self::note($entry_id, $text);
                     Orboni_FF_Log::error(sprintf('Entry %d: payment reversed on session %s.', $entry_id, $id));
                     self::reach($entry_id, self::REVERSING, $id);
+                    self::alert($entry_id, 'reversed:'.$id, $text);
                 }
                 self::take_back($entry_id, $session);
             }
 
             if ($event === self::EXTRA) {
-                self::note($entry_id, sprintf(
+                $text = sprintf(
                     /* translators: %s: the amount received in all, with its currency */
                     __('More money arrived after this entry was paid: %s received in all. Orboni does not complete a payment twice; send the difference back from your wallet if the payer asks.', 'orboni-for-fluent-forms'),
                     self::money($session, 'amount_received')
-                ));
+                );
+                self::note($entry_id, $text);
+                self::alert($entry_id, 'extra:'.$id.':'.self::money($session, 'amount_received'), $text);
             }
 
             return;
@@ -1226,15 +1516,122 @@ class Orboni_FF_Entries
             }
 
             // Another of the entry's sessions paid too.
-            self::note($entry_id, sprintf(
+            $text = sprintf(
                 /* translators: 1: Orboni session id, 2: the amount received, with its currency */
                 __('This entry was already paid, and another payment page (%1$s) was paid as well: %2$s. Send it back to the payer from your wallet.', 'orboni-for-fluent-forms'),
                 $id,
                 self::money($session, 'amount_received')
-            ));
+            );
+            self::note($entry_id, $text);
             self::set_state($entry_id, $session);
             Orboni_FF_Log::error(sprintf('Entry %d: paid twice, again by session %s.', $entry_id, $id));
+            self::alert($entry_id, 'paid_twice:'.$id, $text);
+        } elseif ($new) {
+            self::money_elsewhere($entry_id, $session, $step);
         }
+    }
+
+    /**
+     * Money on its way, held for review, or part of a payment, on another
+     * page of an entry a page paid: a note, once a page and kind, and one
+     * email when something is to be done (held money, part of it to send
+     * back, money that left the chain); money on its way gets a note only.
+     * When a payment in full there would still pay the entry (taken back
+     * after the money that paid it left the chain, and still to be paid),
+     * part paid on the page still open is said as such: the page asks for
+     * the rest, and nothing is to be sent back yet; held money is said to
+     * pay it once accepted. What completes is left to its own handling:
+     * "paid as well", or the entry's payment. The page's state is kept, so
+     * money that later leaves the chain there is seen.
+     *
+     * @param  array<string, mixed>  $session
+     * @param  string  $step  how far the entry's payment got
+     */
+    private static function money_elsewhere($entry_id, array $session, $step)
+    {
+        $id = (string) $session['id'];
+        $payment = (string) ($session['payment_status'] ?? '');
+        $status = self::status($entry_id);
+        // Taken back after the money that paid it left the chain: a payment in full here still pays it.
+        $waits = in_array($step, [self::REVERSING, self::REVERSED_STEP], true) && in_array($status, ['pending', 'processing', 'failed'], true);
+        if ($payment === 'unpaid') {
+            // What was on that page left the chain or never confirmed: said, and nothing more to look for there. Not
+            // counted for the entry otherwise, whatever its status (one set back to Pending after another page paid
+            // it included).
+            $then = $waits ? __('The entry still waits for its payment.', 'orboni-for-fluent-forms') : __('It was not counted for this entry: nothing is to be sent back for it.', 'orboni-for-fluent-forms');
+            if (self::vanished($entry_id, $session, $then)) {
+                self::set_state($entry_id, $session);
+            }
+
+            return;
+        }
+        if (! in_array($payment, ['processing', 'held', 'partially_paid'], true)) {
+            return;
+        }
+        $kind = static function ($page, $payment) use ($waits) {
+            if ($payment === 'processing' || $payment === 'held') {
+                return $payment;
+            }
+
+            return $payment === 'partially_paid' ? ($page === 'open' && $waits ? 'asks' : 'back') : '';
+        };
+        [$was_status, $was_payment] = array_pad(explode(':', (string) (self::states($entry_id)[$id] ?? ''), 2), 2, '');
+        $now = $kind((string) ($session['status'] ?? ''), $payment);
+        // Said once a kind: part paid while the page was open, then when it closed, is said again only when it changes what to do.
+        if ($kind($was_status, $was_payment) !== $now) {
+            $label = self::status_label($status);
+            if ($now === 'processing') {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the entry's payment status, e.g. "Paid" */
+                    __('A payment is on its way to Orboni payment page %1$s of this entry, whose payment status is %2$s.', 'orboni-for-fluent-forms'),
+                    $id,
+                    $label
+                ).' '.($waits
+                    ? __('Once it is final, it pays this entry.', 'orboni-for-fluent-forms')
+                    : __('It does not pay this entry: once it is final, a note here says so.', 'orboni-for-fluent-forms'));
+            } elseif ($now === 'held' && $waits) {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the entry's payment status, e.g. "Failed", 3: the amount received, with its currency */
+                    __('Money arrived on Orboni payment page %1$s of this entry, whose payment status is %2$s: %3$s, held for your review in the Orboni dashboard. Accepted there, it pays this entry.', 'orboni-for-fluent-forms'),
+                    $id,
+                    $label,
+                    self::money($session, 'amount_received')
+                );
+            } elseif ($now === 'held') {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the entry's payment status, e.g. "Paid", 3: the amount received, with its currency */
+                    __('Money arrived on Orboni payment page %1$s of this entry, whose payment status is %2$s: %3$s, held for your review in the Orboni dashboard. Decide there, and send it back to the payer from your wallet if they paid twice.', 'orboni-for-fluent-forms'),
+                    $id,
+                    $label,
+                    self::money($session, 'amount_received')
+                );
+            } elseif ($now === 'asks') {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the entry's payment status, e.g. "Failed", 3: the amount received, 4: the amount due, each with its currency */
+                    __('Part of a payment arrived on Orboni payment page %1$s of this entry, whose payment status is %2$s: %3$s of %4$s. The page asks the payer for the rest, and a payment in full there pays this entry: nothing is to be sent back yet.', 'orboni-for-fluent-forms'),
+                    $id,
+                    $label,
+                    self::money($session, 'amount_received'),
+                    self::money($session, 'amount_due')
+                );
+            } else {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the entry's payment status, e.g. "Paid", 3: the amount received, 4: the amount due, each with its currency */
+                    __('Part of a payment arrived on Orboni payment page %1$s of this entry, whose payment status is %2$s: %3$s of %4$s. It does not pay this entry: send it back to the payer from your wallet.', 'orboni-for-fluent-forms'),
+                    $id,
+                    $label,
+                    self::money($session, 'amount_received'),
+                    self::money($session, 'amount_due')
+                );
+            }
+            self::note($entry_id, $text);
+            Orboni_FF_Log::error(sprintf('Entry %d: money %s on session %s of an entry another page paid.', $entry_id, $payment, $id));
+            if ($now === 'back' || $now === 'held') {
+                // Money to settle: on its way is emailed only if it then leaves the chain ({@see vanished()}) or lands.
+                self::alert($entry_id, 'elsewhere:'.$id.':'.$now, $text);
+            }
+        }
+        self::set_state($entry_id, $session);
     }
 
     /**

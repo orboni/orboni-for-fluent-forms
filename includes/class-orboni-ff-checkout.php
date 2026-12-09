@@ -75,10 +75,33 @@ class Orboni_FF_Checkout
                 return self::refused('paid');
             }
 
-            return self::refused(self::paid_short($session) ? 'settle' : 'moving');
+            return self::refused(self::arrived($entry_id, $session));
         }
 
         return self::session_url($entry, $api, $amount, $currency, $session);
+    }
+
+    /**
+     * What to tell the payer of money on the entry's page that has not paid
+     * it (yet), as read just now: `settle` for a page paid in full that does
+     * not cover what the entry costs now, `moving` for anything else on its
+     * way (a page that covers it and is still being recorded, by another
+     * request that holds the entry or after a step that failed, included).
+     * The same whether this request applied the page or found the entry
+     * busy. A page paid in full and recorded without paying the entry (it
+     * was set back to Pending while paid, or its total changed after a page
+     * paid short) is `settle` too, whatever this page covers now: nothing
+     * records it by itself any more.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    private static function arrived($entry_id, array $session)
+    {
+        if (Orboni_FF_Entries::paid_short($entry_id)) {
+            return 'settle';
+        }
+
+        return self::paid_short($session) && ! Orboni_FF_Entries::covered($entry_id, $session) ? 'settle' : 'moving';
     }
 
     /**
@@ -98,9 +121,11 @@ class Orboni_FF_Checkout
      * takes the entry up (`fluentform/before_insert_payment_form`, ahead of
      * Fluent Forms' own at 10): Fluent Forms would rewrite a Pending entry's
      * items and total first, then hand it to its payment method. An entry
-     * whose crypto payment is on its way, held, part paid, paid, or cannot
-     * be checked just now is not taken up, whichever method the form is
-     * sent with: the form says why, and nothing changes.
+     * whose crypto payment is on its way, held, part paid, paid, being paid
+     * on a page with a coin chosen, or cannot be checked just now is not
+     * taken up, whichever method the form is sent with: the form says why
+     * (with the link back to that page, for a coin chosen), and nothing
+     * changes.
      *
      * @param  array<string, mixed>|object  $insert  the entry about to be saved, its `response` as JSON
      * @param  array<string, mixed>  $data  the form's fields
@@ -126,13 +151,19 @@ class Orboni_FF_Checkout
             return;
         }
         Orboni_FF_Log::info(sprintf('Entry %d: its form sent again, not taken up (%s).', $entry_id, $code));
-        wp_send_json(['errors' => [self::refusal($code)]], 423);
+        $error = esc_html(self::refusal($code));
+        if ($code === 'picking') {
+            // Back to that page: its link, which opens the page open now.
+            $error .= ' <a class="orboni-ff-pay" href="'.esc_url(Orboni_FF_Plugin::return_url($entry_id, 'pay')).'">'.esc_html__('Go back to the payment page', 'orboni-for-fluent-forms').'</a>';
+        }
+        wp_send_json(['errors' => [$error]], 423);
     }
 
     /**
      * Why a waiting entry may not be paid again: a payment of its is being
-     * recorded, on its way, held, part paid, or paid short; or its current
-     * page cannot be read just now. '' when it may.
+     * recorded, on its way, held, part paid, or paid short; a coin is chosen
+     * on its current page (`picking`); or that page cannot be read just
+     * now. '' when it may.
      */
     private static function taken($entry_id)
     {
@@ -166,7 +197,12 @@ class Orboni_FF_Checkout
                 return 'paid';
             }
 
-            return self::paid_short($session) ? 'settle' : 'moving';
+            return self::arrived($entry_id, $session);
+        }
+        if (Orboni_FF_Entries::picking($entry_id, $session)) {
+            // A coin is chosen on the page: the payer may be paying it, from an exchange. Left open, and the
+            // entry's total not rewritten under it: a payment there would no longer cover a new one.
+            return 'picking';
         }
 
         return '';
@@ -249,6 +285,13 @@ class Orboni_FF_Checkout
         // unless it has run out or is about to (REUSE_MIN_SECONDS).
         if (self::reusable($current) && Orboni_FF_Entries::belongs($entry_id, $current) && (string) Orboni_FF_Entries::meta($entry_id, Orboni_FF_Entries::META_AMOUNT) === $priced) {
             Orboni_FF_Log::info(sprintf('Entry %d: session %s reused.', $entry_id, $current['id']));
+
+            return $current['url'];
+        }
+        // A coin chosen on the open page for the same amount: the payer may be paying it. Not replaced, whatever
+        // time it has left: a second page beside it would take a payment of its own.
+        if (Orboni_FF_Entries::picking($entry_id, $current) && is_string($current['url'] ?? null) && (string) Orboni_FF_Entries::meta($entry_id, Orboni_FF_Entries::META_AMOUNT) === $priced) {
+            Orboni_FF_Log::info(sprintf('Entry %d: session %s, with a coin chosen on it, opened again.', $entry_id, $current['id']));
 
             return $current['url'];
         }
@@ -465,6 +508,9 @@ class Orboni_FF_Checkout
 
             case 'part_paid':
                 return __('Part of your payment arrived before the payment page closed. Please contact us about it before paying again: what you sent is not lost.', 'orboni-for-fluent-forms');
+
+            case 'picking':
+                return __('You have started paying this entry with crypto: a coin is chosen on its payment page. Finish that payment there, or send the form again once that page has closed.', 'orboni-for-fluent-forms');
 
             case 'settle':
                 return __('Your payment arrived, but it does not cover what this entry costs now. Please contact us about it before paying again: what you sent is not lost.', 'orboni-for-fluent-forms');

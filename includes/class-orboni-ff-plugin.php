@@ -108,8 +108,17 @@ class Orboni_FF_Plugin
         if ($id !== '' && $secret !== '' && (self::open($entry_id) || Orboni_FF_Entries::unfinished($entry_id))) {
             $api = new Orboni_FF_Api($secret);
             [$result, $session] = Orboni_FF_Entries::sync($entry_id, $id);
-            if ($action === 'cancel' && $result === 'applied' && Orboni_FF_Entries::belongs($entry_id, $session) && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid') {
-                // Left with nothing paid on it: closed, so nothing arrives on it later.
+            if ($action === 'cancel' && $result === 'applied' && Orboni_FF_Entries::picking($entry_id, $session)) {
+                // An address was shown: the payer may have sent to it from an exchange. Left open; said once.
+                if (Orboni_FF_Entries::spare($entry_id, $id)) {
+                    Orboni_FF_Entries::note($entry_id, sprintf(
+                        /* translators: %s: Orboni checkout session id */
+                        __('The payer went back from the Orboni payment page %s after choosing a coin on it, so it was left open: they may have sent the payment from an exchange. A payment that arrives on it still pays this entry.', 'orboni-for-fluent-forms'),
+                        $id
+                    ));
+                }
+            } elseif ($action === 'cancel' && $result === 'applied' && Orboni_FF_Entries::untouched($entry_id, $session)) {
+                // Nobody may be paying it: closed, so nothing arrives on it later.
                 $closed = $api->expire_session($id);
                 if (is_wp_error($closed)) {
                     Orboni_FF_Log::error(sprintf('Entry %d: the payer went back, but session %s could not be closed: %s', $entry_id, $id, $closed->get_error_message()));
@@ -136,8 +145,10 @@ class Orboni_FF_Plugin
         if (! self::open($entry_id)) {
             self::page($entry_id, 'closed');
         }
-        // Paid in full on its page, and the entry still waits: it did not cover it, and is not on its way.
-        if ((is_array($session) && Orboni_FF_Checkout::paid_short($session)) || Orboni_FF_Entries::paid_short($entry_id)) {
+        // Paid in full on its page, and the entry still waits: it did not cover it, and is not on its way. Judged the
+        // same whether this request applied the page or another request holds the entry (`busy`): a page that covers
+        // the entry and is not recorded yet is on its way, one that does not is said so now.
+        if ((is_array($session) && Orboni_FF_Checkout::paid_short($session) && ! Orboni_FF_Entries::covered($entry_id, $session)) || Orboni_FF_Entries::paid_short($entry_id)) {
             self::page($entry_id, 'settle');
         }
         if (is_array($session) && Orboni_FF_Checkout::money_moving($session)) {
@@ -156,7 +167,35 @@ class Orboni_FF_Plugin
             self::page($entry_id, 'checking');
         }
 
+        // A coin chosen on the page they left: open still, and said so, with the way back to it. Left open by this
+        // back link, found so while another request holds the entry, or come back to with too little time left
+        // to be sent on to it.
+        if (Orboni_FF_Entries::picking($entry_id, $session) && $session['id'] === $id) {
+            self::page($entry_id, 'left_open', '', self::back_to($entry_id, $session));
+        }
+        // Gone back from a page that is still open (another request holds the entry, or Orboni did not close it):
+        // neither cancelled nor kept for a coin.
+        if ($action === 'cancel' && is_array($session) && ($session['status'] ?? '') === 'open') {
+            self::page($entry_id, 'left');
+        }
+
         self::page($entry_id, $action === 'cancel' ? 'cancelled' : 'expired');
+    }
+
+    /**
+     * The way back to a page left open for the coin chosen on it: the
+     * entry's "Pay with crypto" link, which opens it again, when it is the
+     * entry's current page; the page itself when it is an older one.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    private static function back_to($entry_id, array $session)
+    {
+        if ($session['id'] !== Orboni_FF_Entries::meta($entry_id, Orboni_FF_Entries::META_SESSION) && is_string($session['url'] ?? null)) {
+            return $session['url'];
+        }
+
+        return self::return_url($entry_id, 'pay');
     }
 
     /** "Pay with crypto" on an entry still waiting: its payment page, the one open or a new one; or a page saying why not. */
@@ -207,7 +246,7 @@ class Orboni_FF_Plugin
      * Fluent Forms' payment page with what happened to the payment, and the
      * entry's "Pay with crypto" link while it can be paid with crypto.
      */
-    private static function page($entry_id, $what, $message = '')
+    private static function page($entry_id, $what, $message = '', $link = '')
     {
         $titles = [
             'moving' => __('Payment on its way', 'orboni-for-fluent-forms'),
@@ -216,6 +255,8 @@ class Orboni_FF_Plugin
             'checking' => __('Payment not checked yet', 'orboni-for-fluent-forms'),
             'cancelled' => __('Payment cancelled', 'orboni-for-fluent-forms'),
             'expired' => __('Payment page closed', 'orboni-for-fluent-forms'),
+            'left_open' => __('Payment page left open', 'orboni-for-fluent-forms'),
+            'left' => __('Payment not finished', 'orboni-for-fluent-forms'),
             'closed' => __('Payment', 'orboni-for-fluent-forms'),
         ];
         $texts = [
@@ -225,14 +266,16 @@ class Orboni_FF_Plugin
             'checking' => __('Your payment could not be checked just now. If you paid, it is recorded by itself once it is confirmed; you can close this page.', 'orboni-for-fluent-forms'),
             'cancelled' => __('The crypto payment was cancelled. Your entry is kept: pay it with crypto here, or send the form again to pay another way.', 'orboni-for-fluent-forms'),
             'expired' => __('The payment page closed before a payment arrived. Your entry is kept: pay it again here.', 'orboni-for-fluent-forms'),
+            'left_open' => __('The payment page was left open, since a coin was chosen on it: a payment sent to it still pays this entry. To go back to it, pay with crypto here.', 'orboni-for-fluent-forms'),
+            'left' => __('You left the payment page before paying. Your entry is kept: pay it with crypto here, or send the form again to pay another way.', 'orboni-for-fluent-forms'),
             'closed' => Orboni_FF_Checkout::refusal('closed'),
         ];
         $title = $titles[$what] ?? __('Crypto payment', 'orboni-for-fluent-forms');
         $text = $message !== '' ? $message : ($texts[$what] ?? Orboni_FF_Checkout::refusal($what));
 
         $html = '<p>'.esc_html($text).'</p>';
-        if (in_array($what, ['cancelled', 'expired', 'unavailable'], true) && self::open($entry_id) && ! Orboni_FF_Entries::on_its_way($entry_id) && ! Orboni_FF_Entries::part_paid_closed($entry_id)) {
-            $html .= '<p><a class="orboni-ff-pay" href="'.esc_url(self::return_url($entry_id, 'pay')).'">'.esc_html__('Pay with crypto', 'orboni-for-fluent-forms').'</a></p>';
+        if (in_array($what, ['cancelled', 'expired', 'unavailable', 'left_open', 'left'], true) && self::open($entry_id) && ! Orboni_FF_Entries::on_its_way($entry_id) && ! Orboni_FF_Entries::part_paid_closed($entry_id)) {
+            $html .= '<p><a class="orboni-ff-pay" href="'.esc_url($link !== '' ? $link : self::return_url($entry_id, 'pay')).'">'.esc_html__('Pay with crypto', 'orboni-for-fluent-forms').'</a></p>';
         }
 
         $processor = new Orboni_FF_Processor;
@@ -242,7 +285,7 @@ class Orboni_FF_Plugin
             'title' => $title,
             'result' => false,
             'error' => $html,
-            'type' => in_array($what, ['moving', 'checking'], true) ? 'pending' : 'failed',
+            'type' => in_array($what, ['moving', 'checking', 'left_open'], true) ? 'pending' : 'failed',
             'is_new' => false,
         ]);
         exit;

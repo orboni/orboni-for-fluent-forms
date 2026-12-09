@@ -4,7 +4,7 @@
  * Plugin Name:       Orboni for Fluent Forms
  * Plugin URI:        https://orboni.com/docs/fluent-forms
  * Description:       Take payments, orders and donations through Fluent Forms in crypto — USDT, USDC, BTC, ETH and more — paid straight to your own wallets. A payment method for Fluent Forms' Payment Method field; Orboni never holds your money.
- * Version:           1.0.0
+ * Version:           1.0.1
  * Requires at least: 6.5
  * Requires PHP:      7.4
  * Requires Plugins:  fluentform
@@ -18,7 +18,7 @@ defined('ABSPATH') || exit;
 
 use FluentForm\App\Helpers\Helper;
 
-define('ORBONI_FF_VERSION', '1.0.0');
+define('ORBONI_FF_VERSION', '1.0.1');
 define('ORBONI_FF_FILE', __FILE__);
 define('ORBONI_FF_DIR', plugin_dir_path(__FILE__));
 define('ORBONI_FF_URL', plugin_dir_url(__FILE__));

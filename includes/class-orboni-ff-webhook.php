@@ -74,7 +74,7 @@ class Orboni_FF_Webhook
         $id = (string) ($object['id'] ?? '');
         $reference = (string) ($object['client_reference_id'] ?? '');
         $site = (string) (((array) ($object['metadata'] ?? []))['fluentforms_site'] ?? '');
-        if (preg_match(Orboni_FF_Api::SESSION_ID, $id) !== 1 || ! ctype_digit($reference) || $site !== Orboni_FF_Settings::site_key()) {
+        if (preg_match(Orboni_FF_Api::SESSION_ID, $id) !== 1 || ! ctype_digit($reference) || ! Orboni_FF_Settings::is_site($site)) {
             // Another site's, or a payment link's: not ours to act on.
             return self::answer(200, 'ignored');
         }
