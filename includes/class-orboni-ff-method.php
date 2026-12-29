@@ -115,6 +115,9 @@ class Orboni_FF_Method extends BasePaymentMethod
         if (Orboni_FF_Settings::is_test_key()) {
             $lines[] = ['info', __('Crypto is in test mode: a test key makes test payments only. Open the payment page while signed in to your Orboni dashboard to simulate one.', 'orboni-for-fluent-forms')];
         }
+        if (version_compare(FLUENTFORM_VERSION, '7.0', '>=')) {
+            $lines[] = ['info', __('The secret key decides between live and test payments, not the payment mode picked on this screen: sk_live_… takes real payments, sk_test_… test ones.', 'orboni-for-fluent-forms')];
+        }
 
         $html = '<p>'.esc_html__('Payers choose USDT, USDC, BTC, ETH or another coin on Orboni\'s payment page and pay straight to the wallets set in your Orboni dashboard.', 'orboni-for-fluent-forms').'</p>';
         foreach ($lines as [$type, $text]) {
@@ -126,7 +129,11 @@ class Orboni_FF_Method extends BasePaymentMethod
 
     /**
      * The settings for Fluent Forms' screen: the key and the secret never
-     * go back to the browser, only that they are saved.
+     * go back to the browser, only that they are saved. Fluent Forms 7 puts
+     * a Live and a Test tab over every method's settings, and a badge with
+     * the mode in its list, from `payment_mode`, "test" where a method names
+     * none: here the saved key says which, and {@see sanitize()} keeps no
+     * mode of its own.
      *
      * @return array<string, string>
      */
@@ -137,6 +144,9 @@ class Orboni_FF_Method extends BasePaymentMethod
             if ($settings[$field] !== '') {
                 $settings[$field] = Orboni_FF_Settings::MASK;
             }
+        }
+        if (Orboni_FF_Settings::secret_key() !== '') {
+            $settings['payment_mode'] = Orboni_FF_Settings::is_test_key() ? 'test' : 'live';
         }
 
         return $settings;

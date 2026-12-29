@@ -5,7 +5,7 @@ Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
 Requires Plugins: fluentform
-Stable tag: 1.0.1
+Stable tag: 1.0.2
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -51,7 +51,7 @@ Your forms can be priced in US dollars, euros, pounds, Swiss francs, złoty, Cze
 2. In Fluent Forms → Global Settings → Payment Settings, switch the payment module on if it is off, and check its currency.
 3. Sign up at [orboni.com](https://orboni.com), add a project and set the wallet addresses you want to be paid to.
 4. In the Orboni dashboard, under Developers → API keys, copy the secret key. Use a test key (`sk_test_…`) first.
-5. In WordPress, go to Fluent Forms → Global Settings → Payment Settings → Payment Methods → Crypto (Orboni), tick the status box and paste the secret key.
+5. In WordPress, go to Fluent Forms → Global Settings → Payment Settings → Payment Methods → Crypto (Orboni) and paste the secret key. In Fluent Forms 6, tick the status box too; in Fluent Forms 7, open the method with Manage, and the first save switches it on (later, the switch in the list does).
 6. In the Orboni dashboard, under Developers → Webhooks, add an endpoint at the webhook address the method's settings show (`https://your-site.example/wp-json/orboni-fluent-forms/v1/webhook`) and paste its signing secret (`whsec_…`) into the method's settings. Save.
 7. In the form editor, add a payment item and a Payment Method field to your form, and tick Crypto (Orboni) in the Payment Method field. Its label is the one payers see.
 8. Send the form as a payer. Once it works, switch to your live key.
@@ -113,6 +113,9 @@ Every request carries your Orboni secret key. Orboni's [Terms of Service](https:
 4. An entry paid with crypto, with its transaction and notes.
 
 == Changelog ==
+
+= 1.0.2 =
+* Tested with Fluent Forms 7.0.1. Its new settings screen shows a Live and a Test tab for every payment method, and always opened ours on Test: it now opens on the mode of your secret key, and says that the key decides, not the tab.
 
 = 1.0.1 =
 * Your site's payment pages are now told apart from other sites' by the site's address as saved in Settings → General, not by the address of each request, which a language plugin (language folders) or a request over https changes: a page made in one language could be taken for another site's when Orboni's webhook arrived. Pages made by 1.0.0 under your site's own address are still recognised; one made under a language folder (/fr/, say) still is not, as in 1.0.0. A page made under an earlier address of your site (before a move from http to https, say) is left alone, with a note on its entry, once.
